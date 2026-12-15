@@ -1,0 +1,51 @@
+name: Keep Happnin background work running
+
+# Happnin's hosting only runs the app while a request is open. This job keeps
+# a request open (about 100s at a time, back to back) so event imports and
+# notifications keep running even when nobody is using the app.
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: happnin-background-work
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  keep-awake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 62
+    steps:
+      - name: Keep this schedule enabled
+        # GitHub disables schedules in repositories with 60 days of no activity.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/keep-awake.yml/enable" || true
+      - name: Hold background-work windows
+        env:
+          KEY: ${{ secrets.HAPPNIN_BACKGROUND_WORK_KEY }}
+          URL: https://happnin.info/api/internal/background-work
+        run: |
+          end=$((SECONDS + 58 * 60))
+          while [ $SECONDS -lt $end ]; do
+            code=$(curl -s -o out.json -w '%{http_code}' -m 115 -X POST -H "x-background-work-key: $KEY" "$URL" || echo 000)
+            if [ "$code" = "200" ]; then
+              status=$(jq -r '.status // "unknown"' out.json 2>/dev/null || echo unknown)
+              echo "$(date -u +%H:%M:%S) $status $(cat out.json)"
+              if [ "$status" != "busy" ]; then sleep 30; fi
+            elif [ "$code" = "401" ]; then
+              echo "::error::Key rejected (401). The app's SESSION_SECRET may have changed."
+              exit 1
+            elif [ "$code" = "404" ]; then
+              echo "::notice::Background-work address not published yet (404)."
+              exit 0
+            else
+              echo "$(date -u +%H:%M:%S) HTTP $code, retrying"
+              sleep 10
+            fi
+          done
